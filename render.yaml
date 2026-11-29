@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: hindi-ai-reading-fixer
+    runtime: python
+    plan: starter
+    buildCommand: |
+      apt-get update && apt-get install -y ffmpeg
+      pip install --upgrade pip
+      pip install -r requirements.txt
+    startCommand: python app.py
+    envVars:
+      - key: APP_USERNAME
+        sync: false
+      - key: APP_PASSWORD
+        sync: false
+      - key: DATA_DIR
+        value: /var/data
+    disk:
+      name: reading-fixer-data
+      mountPath: /var/data
+      sizeGB: 10
+      
