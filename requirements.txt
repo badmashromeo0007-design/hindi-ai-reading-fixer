@@ -1,0 +1,6 @@
+gradio>=4.44.0
+faster-whisper>=1.0.3
+TTS>=0.22.0
+pydub>=0.25.1
+rapidfuzz>=3.9.0
+torch>=2.1.0
