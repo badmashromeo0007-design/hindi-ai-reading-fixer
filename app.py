@@ -1,88 +1,94 @@
+import asyncio
 import os
 import gradio as gr
+import edge_tts
+from faster_whisper import WhisperModel
+from pydub import AudioSegment
 
-from voice_word_fixer import (
-    find_mismatched_words,
-    generate_replacement_word_xtts,
-    replace_segment_and_export_flac,
-    transcribe_audio_words,
-)
+DATA_DIR = os.environ.get("DATA_DIR", ".")
+OUTPUT_DIR = os.path.join(DATA_DIR, "outputs")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+DEVICE = "cpu"
+COMPUTE_TYPE = "int8"
+MODEL_SIZE = os.environ.get("WHISPER_MODEL_SIZE", "small")
+model = WhisperModel(MODEL_SIZE, device=DEVICE, compute_type=COMPUTE_TYPE)
 
 
-def analyze_audio_against_script(audio_path: str, script_text: str, threshold: int):
+def transcribe_with_timestamps(audio_path: str):
     if not audio_path:
-        raise gr.Error("कृपया पहले हिंदी ऑडियो फ़ाइल अपलोड करें।")
-    if not script_text or not script_text.strip():
-        raise gr.Error("कृपया कहानी की सही स्क्रिप्ट पेस्ट करें।")
+        return "Kripya pehle audio file upload karein."
 
-    words = transcribe_audio_words(audio_path)
-    transcript_preview = "\n".join(
-        f"[{w['start']:.2f}s - {w['end']:.2f}s] {w['raw_word']}" for w in words
-    )
+    segments, _ = model.transcribe(audio_path, word_timestamps=True)
+    lines = []
 
-    mismatches = find_mismatched_words(words, script_text, threshold=int(threshold))
-    table_rows = [
-        [
-            m["id"],
-            m["start"],
-            m["end"],
-            m["heard"],
-            m["suggested"],
-            m["similarity"],
-        ]
-        for m in mismatches
-    ]
+    for seg in segments:
+        if seg.words:
+            for w in seg.words:
+                word_clean = w.word.strip()
+                lines.append(f"[{w.start:.2f}s - {w.end:.2f}s]  {word_clean}")
+        else:
+            lines.append(f"[{seg.start:.2f}s - {seg.end:.2f}s]  {seg.text.strip()}")
 
-    summary = f"कुल पहचाने गए शब्द: {len(words)} | संभावित अंतर/गलत हिस्से: {len(mismatches)}"
-    return summary, transcript_preview, table_rows
+    return "\n".join(lines) if lines else "Koi speech detect nahi hui."
 
 
-def load_selected_row(table_data, row_index: int):
-    if not table_data:
-        raise gr.Error("पहले ऑडियो और स्क्रिप्ट का विश्लेषण करें।")
-    idx = int(row_index) - 1
-    if idx < 0 or idx >= len(table_data):
-        raise gr.Error("कृपया मान्य Row # दर्ज करें।")
-
-    row = table_data[idx]
-    start_sec = float(row[1])
-    end_sec = float(row[2])
-    suggested_word = str(row[4])
-    return start_sec, end_sec, suggested_word
+async def _generate_edge_tts(text: str, voice: str, rate_pct: int, pitch_hz: int, out_file: str):
+    rate_str = f"{rate_pct:+d}%"
+    pitch_str = f"{pitch_hz:+d}Hz"
+    communicate = edge_tts.Communicate(text=text.strip(), voice=voice, rate=rate_str, pitch=pitch_str)
+    await communicate.save(out_file)
 
 
-def generate_word_audio_ui(corrected_word: str, voice_ref_path: str):
-    try:
-        out_path = generate_replacement_word_xtts(
-            text=corrected_word,
-            speaker_wav_path=voice_ref_path,
-            language="hi",
-        )
-        return out_path, f"सही शब्द जनरेट हो गया: '{corrected_word}'"
-    except Exception as exc:
-        raise gr.Error(str(exc))
+def generate_word_tts(text: str, voice: str, rate_pct: int, pitch_hz: int):
+    if not text or not text.strip():
+        raise gr.Error("Kripya sahi word ya phonetic spelling likhein.")
+
+    out_path = os.path.join(OUTPUT_DIR, "tts_word.wav")
+    asyncio.run(_generate_edge_tts(text, voice, int(rate_pct), int(pitch_hz), out_path))
+    return out_path
 
 
-def apply_correction_ui(
+def replace_word_segment(
     base_audio_path: str,
     replacement_audio_path: str,
     start_sec: float,
     end_sec: float,
-    crossfade_ms: int,
-    gain_db: float,
+    crossfade_ms: int = 40,
+    gain_adjust_db: float = 0.0,
 ):
-    try:
-        flac_path = replace_segment_and_export_flac(
-            base_audio_path=base_audio_path,
-            replacement_audio_path=replacement_audio_path,
-            start_sec=start_sec,
-            end_sec=end_sec,
-            crossfade_ms=crossfade_ms,
-            gain_db=gain_db,
-        )
-        return flac_path, "नई lossless FLAC ऑडियो तैयार हो गई है। कृपया सुनकर जाँच लें।"
-    except Exception as exc:
-        raise gr.Error(str(exc))
+    if not base_audio_path:
+        raise gr.Error("Main AI audio file upload karein.")
+    if not replacement_audio_path:
+        raise gr.Error("Replacement word ki audio file, mic recording, ya TTS audio dein.")
+    if end_sec <= start_sec:
+        raise gr.Error("End time (sec), Start time (sec) se bada hona chahiye.")
+
+    base_audio = AudioSegment.from_file(base_audio_path)
+    fix_audio = AudioSegment.from_file(replacement_audio_path)
+
+    if gain_adjust_db != 0.0:
+        fix_audio = fix_audio + gain_adjust_db
+
+    fix_audio = fix_audio.set_frame_rate(base_audio.frame_rate).set_channels(base_audio.channels)
+
+    start_ms = max(0, int(start_sec * 1000))
+    end_ms = min(len(base_audio), int(end_sec * 1000))
+
+    before_part = base_audio[:start_ms]
+    after_part = base_audio[end_ms:]
+
+    min_len = min(len(before_part), len(after_part), len(fix_audio))
+    cf = max(0, min(int(crossfade_ms), min_len // 2))
+
+    if cf > 0:
+        combined = before_part.append(fix_audio, crossfade=cf).append(after_part, crossfade=cf)
+    else:
+        combined = before_part + fix_audio + after_part
+
+    out_flac = os.path.join(OUTPUT_DIR, "fixed_audio.flac")
+    combined.export(out_flac, format="flac")
+    return out_flac
 
 
 def get_auth_tuple():
@@ -93,103 +99,89 @@ def get_auth_tuple():
     return None
 
 
-with gr.Blocks(title="Hindi AI Reading Correction System") as demo:
-    gr.Markdown("# Hindi AI Reading Correction System (XTTS v2 + FLAC)")
+with gr.Blocks(title="AI Voice Word Fixer (FLAC + Edge-TTS)") as demo:
+    gr.Markdown("## AI Voice Pronunciation & Word Fixer (High-Quality FLAC)")
     gr.Markdown(
-        "1. हिंदी ऑडियो और सही स्क्रिप्ट दें → 2. संभावित गलत शब्द देखें और पुष्टि करें → "
-        "3. Voice Reference के साथ XTTS v2 से सही शब्द बनाएं → 4. नई FLAC ऑडियो डाउनलोड करें।"
+        "1. AI audio upload karein aur **Extract Word Timestamps** dabayein.\n"
+        "2. Sahi word ya toh **Text se TTS generate** karein, ya **Mic/File se upload** karein.\n"
+        "3. **Start** aur **End** time (seconds mein) set karke **Fix & Export FLAC** dabayein."
     )
 
     with gr.Row():
-        audio_input = gr.Audio(label="1. Original Hindi Audio", type="filepath")
-        script_input = gr.Textbox(
-            label="2. कहानी की सही स्क्रिप्ट (Correct Script)",
-            lines=8,
-            placeholder="यहाँ कहानी का सही टेक्स्ट पेस्ट करें...",
-        )
+        base_audio_input = gr.Audio(label="Original AI Audio", type="filepath")
+        transcript_btn = gr.Button("Extract Word Timestamps", variant="primary")
 
-    with gr.Row():
-        similarity_slider = gr.Slider(
-            label="समानता थ्रेशोल्ड (कम रखने पर ज़्यादा संभावित अंतर दिखेंगे)",
-            minimum=40,
-            maximum=95,
-            value=75,
-            step=5,
-        )
-        analyze_btn = gr.Button("ऑडियो और स्क्रिप्ट मिलाएँ", variant="primary")
-
-    status_box = gr.Textbox(label="विश्लेषण सारांश", interactive=False)
-
-    with gr.Accordion("पूरा Word Transcript (Timestamps के साथ)", open=False):
-        transcript_box = gr.Textbox(label="Whisper Transcript", lines=10, interactive=False)
-
-    gr.Markdown("### 3. संभावित गलत शब्द जाँचें और चुनें")
-    mismatch_table = gr.Dataframe(
-        headers=["Row #", "Start (s)", "End (s)", "सुना गया शब्द", "स्क्रिप्ट का शब्द", "Match %"],
-        datatype=["number", "number", "number", "str", "str", "number"],
+    transcript_box = gr.Textbox(
+        label="Detected Words & Timestamps",
+        lines=12,
         interactive=False,
+        placeholder="[0.40s - 0.85s]  word...",
     )
 
+    gr.Markdown("### Option A: Text se Sahi Word Generate Karein (Edge-TTS)")
     with gr.Row():
-        select_row_num = gr.Number(label="सुधारने के लिए Row # चुनें", value=1, precision=0)
-        load_row_btn = gr.Button("चुनी हुई Row लोड करें")
-
-    gr.Markdown("### 4. पुष्टि करें, Voice Reference दें और XTTS v2 से शब्द बदलें")
-    with gr.Row():
-        start_time_box = gr.Number(label="Start Time (sec)", value=0.0, step=0.05)
-        end_time_box = gr.Number(label="End Time (sec)", value=0.5, step=0.05)
-        corrected_word_box = gr.Textbox(
-            label="पुष्टि किया हुआ सही शब्द (ज़रूरत हो तो संपादित करें)",
-            placeholder="जैसे: योद्धा",
+        tts_text_input = gr.Textbox(
+            label="Sahi Word / Phonetic Spelling (Hindi ya English)",
+            placeholder="Jaise: योद्धा ya Brahmastra",
         )
+        tts_voice_input = gr.Dropdown(
+            label="Voice",
+            choices=[
+                "hi-IN-MadhurNeural",
+                "hi-IN-SwaraNeural",
+                "en-IN-PrabhatNeural",
+                "en-IN-NeerjaNeural",
+            ],
+            value="hi-IN-MadhurNeural",
+        )
+    with gr.Row():
+        tts_rate_input = gr.Slider(label="Speed (%)", minimum=-50, maximum=50, value=0, step=5)
+        tts_pitch_input = gr.Slider(label="Pitch (Hz)", minimum=-50, maximum=50, value=0, step=5)
+        gen_tts_btn = gr.Button("Generate Word Audio")
 
-    voice_ref_input = gr.Audio(
-        label="अनुमति प्राप्त Voice Reference (6–15 सेकंड की साफ़ आवाज़)",
+    gr.Markdown("### Option B: Replace Word & Export Lossless FLAC")
+    fix_word_audio = gr.Audio(
+        label="Replacement Word Audio (TTS se aayega, ya File/Mic se dein)",
         sources=["upload", "microphone"],
         type="filepath",
     )
 
-    gen_word_btn = gr.Button("XTTS v2 से सही शब्द जनरेट करें", variant="primary")
-    generated_word_audio = gr.Audio(label="जनरेट किया गया शब्द (सुनकर जाँचें)", type="filepath")
-    gen_status_box = gr.Textbox(label="शब्द जनरेशन स्थिति", interactive=False)
-
     with gr.Row():
-        crossfade_slider = gr.Slider(label="Crossfade (ms)", minimum=0, maximum=120, value=35, step=5)
-        gain_slider = gr.Slider(label="Volume Adjust (dB)", minimum=-12.0, maximum=12.0, value=0.0, step=0.5)
+        start_sec_input = gr.Number(label="Word Start Time (sec)", value=0.0, step=0.05)
+        end_sec_input = gr.Number(label="Word End Time (sec)", value=0.5, step=0.05)
+        crossfade_input = gr.Slider(
+            label="Crossfade Smoothness (ms)", minimum=0, maximum=120, value=40, step=5
+        )
+        gain_input = gr.Slider(
+            label="Volume Adjust (dB)", minimum=-12.0, maximum=12.0, value=0.0, step=0.5
+        )
 
-    apply_fix_btn = gr.Button("पुष्टि करें और नई FLAC ऑडियो बनाएं", variant="primary")
-    final_flac_output = gr.Audio(label="Corrected Output Audio (FLAC)", type="filepath")
-    final_status_box = gr.Textbox(label="अंतिम स्थिति", interactive=False)
+    fix_btn = gr.Button("Fix & Export FLAC", variant="primary")
+    fixed_audio_output = gr.Audio(label="Fixed Output Audio (FLAC)", type="filepath")
 
-    analyze_btn.click(
-        fn=analyze_audio_against_script,
-        inputs=[audio_input, script_input, similarity_slider],
-        outputs=[status_box, transcript_box, mismatch_table],
+    transcript_btn.click(
+        fn=transcribe_with_timestamps,
+        inputs=[base_audio_input],
+        outputs=[transcript_box],
     )
 
-    load_row_btn.click(
-        fn=load_selected_row,
-        inputs=[mismatch_table, select_row_num],
-        outputs=[start_time_box, end_time_box, corrected_word_box],
+    gen_tts_btn.click(
+        fn=generate_word_tts,
+        inputs=[tts_text_input, tts_voice_input, tts_rate_input, tts_pitch_input],
+        outputs=[fix_word_audio],
     )
 
-    gen_word_btn.click(
-        fn=generate_word_audio_ui,
-        inputs=[corrected_word_box, voice_ref_input],
-        outputs=[generated_word_audio, gen_status_box],
-    )
-
-    apply_fix_btn.click(
-        fn=apply_correction_ui,
+    fix_btn.click(
+        fn=replace_word_segment,
         inputs=[
-            audio_input,
-            generated_word_audio,
-            start_time_box,
-            end_time_box,
-            crossfade_slider,
-            gain_slider,
+            base_audio_input,
+            fix_word_audio,
+            start_sec_input,
+            end_sec_input,
+            crossfade_input,
+            gain_input,
         ],
-        outputs=[final_flac_output, final_status_box],
+        outputs=[fixed_audio_output],
     )
 
 
@@ -200,4 +192,3 @@ if __name__ == "__main__":
         server_port=port,
         auth=get_auth_tuple(),
     )
-  
