@@ -1,0 +1,30 @@
+RENDER DEPLOYMENT GUIDE - HINDI AI READING CORRECTION SYSTEM
+
+1. फ़ाइलें तैयार करें:
+   अपनी लोकल डायरेक्टरी में ये फ़ाइलें रखें:
+   - app.py
+   - voice_word_fixer.py
+   - requirements.txt
+   - render.yaml
+   - README.md
+   - .gitignore
+
+2. GitHub पर पुश करें:
+   git init
+   git add .
+   git commit -m "Add Hindi AI Reading Correction System"
+   git branch -M main
+   git remote add origin <YOUR_GITHUB_REPO_URL>
+   git push -u origin main
+
+3. Render पर Blueprint से डिप्लॉय करें:
+   - Render Dashboard में "New +" -> "Blueprint" चुनें।
+   - अपनी GitHub Repository कनेक्ट करें।
+   - Environment Variables में APP_USERNAME और APP_PASSWORD सेट करें।
+   - सुनिश्चित करें कि Persistent Disk '/var/data' पर माउंट हो।
+   - "Apply" / "Deploy" पर क्लिक करें।
+
+4. महत्वपूर्ण ध्यान देने योग्य बातें:
+   - पहला बिल्ड और मॉडल डाउनलोड (Whisper + XTTS v2) समय और स्टोरेज लेगा।
+   - यदि Render इंस्टेंस की RAM कम होने पर प्रोसेस क्रैश हो, तो इंस्टेंस प्लान बढ़ाएं या WHISPER_MODEL_SIZE=base सेट करें।
+   - बदलाव लागू करने से पहले जनरेट किया गया शब्द और अंतिम FLAC ऑडियो सुनकर अवश्य जाँचें।
