@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.env
+outputs/
+temp_audio/
+models/
+*.wav
+*.mp3
+*.flac
+.DS_Store
